@@ -176,7 +176,7 @@ fn scm_flake(
     attr: Vec<String>,
     root: PathBuf,
 ) -> Result<FlakeRef> {
-    const KNOWN: [&str; 5] = ["type", "url", "ref", "rev", "shallow"];
+    const KNOWN: [&str; 6] = ["type", "url", "ref", "rev", "shallow", "submodules"];
     if Path::new(&p.dir).components().any(|c| {
         matches!(
             c,
@@ -192,6 +192,15 @@ fn scm_flake(
             "'{k}' in flake reference '{loc}' is not supported"
         )));
     }
+    let submodules = match p.input.get("submodules") {
+        None => false,
+        Some(AttrVal::Bool(enabled)) if scm.name() == "git" => *enabled,
+        _ => {
+            return Err(Error::Unsupported(format!(
+                "invalid 'submodules' in '{loc}'"
+            )));
+        }
+    };
     let dir = root.join(&p.dir);
     let source = if let Some(rev) = source::str_attr(&p.input, "rev") {
         if !flakeref::is_rev(rev) {
@@ -206,6 +215,7 @@ fn scm_flake(
             r#ref: source::str_attr(&p.input, "ref").map(str::to_owned),
             subdir: p.dir.clone(),
             shallow: source::bool_attr(&p.input, "shallow").unwrap_or(false),
+            submodules,
         }
     } else {
         if let Some(k) = ["ref", "shallow"]
@@ -222,10 +232,18 @@ fn scm_flake(
                 scm.title()
             )));
         }
-        SourceRef::Tracked {
-            scm,
-            root: sys::fs::canonicalize(&root).unwrap_or(root),
-            subdir: p.dir.clone(),
+        let root = sys::fs::canonicalize(&root).unwrap_or(root);
+        if submodules {
+            SourceRef::Submodules {
+                root,
+                subdir: p.dir.clone(),
+            }
+        } else {
+            SourceRef::Tracked {
+                scm,
+                root,
+                subdir: p.dir.clone(),
+            }
         }
     };
     Ok(FlakeRef {
@@ -814,7 +832,7 @@ fn refetch_self(
     }
     let url = source::str_attr(&attrs, "url").expect("Git source URL");
     let _entered = ev.session().enter();
-    let mut tree = fetch_git::from_commit(ev, &attrs, url, Some(repo), pos)?;
+    let mut tree = fetch_git::from_commit(ev, &attrs, url, Some(repo), true, pos)?;
     if shallow {
         tree.counter = None;
     }
@@ -1164,6 +1182,7 @@ mod tests {
                 r#ref: Some("HEAD".into()),
                 subdir: String::new(),
                 shallow: false,
+                submodules: false,
             }
         );
 
@@ -1179,6 +1198,7 @@ mod tests {
                 r#ref: None,
                 subdir: "sub".to_string(),
                 shallow: false,
+                submodules: false,
             }
         );
 
@@ -1199,7 +1219,12 @@ mod tests {
         };
         assert!(unsupported(&format!("{url}?ref=main")).contains("no 'rev'"));
         assert!(unsupported(&format!("{url}?shallow=1")).contains("no 'rev'"));
-        assert!(unsupported(&format!("{url}?submodules=1")).contains("'submodules'"));
+        assert!(matches!(
+            parse_flake_ref(&format!("{url}?submodules=1"), b"/", None)
+                .unwrap()
+                .source,
+            SourceRef::Submodules { .. }
+        ));
         assert!(unsupported("git+https://x.org/a").contains("only local paths"));
 
         // a rev that is not one says so, instead of the repository reporting

@@ -160,8 +160,9 @@ pub fn tracked_source(
 /// (git.cc:getAccessorFromCommit), under the store `name`, without what
 /// `Scm::export_ignored` drops when `export` is set. When `submodules` is
 /// set, it holds the ref the commit was asked by, and each submodule is
-/// fetched and mounted. A submodule may be on this machine only when
-/// `local_ok`. With `lfs`, LFS files hold their objects. `None` when the
+/// fetched and mounted. `local_ok` permits fetching local URLs, while
+/// `local_checkout` permits reading initialized gitlinks in the selected
+/// root. With `lfs`, LFS files hold their objects. `None` when the
 /// repository has not got the revision.
 #[allow(clippy::too_many_arguments)]
 pub fn commit_tree(
@@ -173,6 +174,7 @@ pub fn commit_tree(
     export: bool,
     submodules: Option<&str>,
     local_ok: bool,
+    local_checkout: bool,
     lfs: bool,
     pos: Pos,
 ) -> EvalResult<Option<Tree>> {
@@ -186,7 +188,8 @@ pub fn commit_tree(
         })
         .and_then(|c| match (c, submodules) {
             (Some(c), Some(r#ref)) => {
-                mount_submodules(ev.trace(), root, c, r#ref, local_ok, lfs).map(Some)
+                mount_submodules(ev.trace(), root, c, r#ref, local_ok, local_checkout, lfs)
+                    .map(Some)
             }
             (c, _) => Ok(c),
         })
@@ -226,6 +229,7 @@ fn mount_submodules(
     mut commit: Commit,
     r#ref: &str,
     local_ok: bool,
+    local_checkout: bool,
     lfs: bool,
 ) -> Result<Commit, String> {
     let subs = git::submodules_at(root, &commit.rev)?;
@@ -245,6 +249,32 @@ fn mount_submodules(
                         "." => Some(r#ref),
                         b => Some(b),
                     };
+                    let scm = scm::named("git").expect("iets knows git");
+                    // Read the recorded revision from the initialized gitlink,
+                    // not from an arbitrary URL in .gitmodules.
+                    if local_checkout && fetch::git::is_local(&url) {
+                        let root = sys::fs::canonicalize(root).map_err(|e| e.to_string())?;
+                        let path = root.join(sys::path_from_internal(&sub.path));
+                        if path.starts_with(&root)
+                            && sys::fs::canonicalize(&path).is_ok_and(|real| real == path)
+                            && trace.stat_now(scm.root_marker(&path).as_os_str().as_bytes(), false)
+                                != Kind::Missing
+                            && let Some(mut child) = scm.tree_at(trace, &path, &sub.rev, false)?
+                        {
+                            if lfs {
+                                fetch::lfs::smudge(trace, &path, &sub.rev, &mut child.entries)?;
+                            }
+                            return mount_submodules(
+                                trace,
+                                &path,
+                                child,
+                                branch.unwrap_or("HEAD"),
+                                local_ok,
+                                true,
+                                lfs,
+                            );
+                        }
+                    }
                     let want = fetch::git::Want {
                         url: &url,
                         rev: Some(&sub.rev),
@@ -253,7 +283,6 @@ fn mount_submodules(
                         local_ok,
                     };
                     let got = fetch::git::open(&want)?;
-                    let scm = scm::named("git").expect("iets knows git");
                     let commit = scm.tree_at(&Trace::default(), &got.repo, &got.rev, false)?;
                     let mut commit = commit.ok_or_else(|| {
                         format!("iets: cannot read revision {} of '{url}'", got.rev)
@@ -262,7 +291,7 @@ fn mount_submodules(
                         fetch::lfs::smudge(trace, &got.repo, &got.rev, &mut commit.entries)?;
                     }
                     let local_ok = local_ok && fetch::git::is_local(&url);
-                    mount_submodules(trace, &got.repo, commit, &got.r#ref, local_ok, lfs)
+                    mount_submodules(trace, &got.repo, commit, &got.r#ref, local_ok, false, lfs)
                 }))
             })
             .collect();
@@ -292,9 +321,13 @@ pub fn commit_source(
     rev: &str,
     subdir: &str,
     shallow: bool,
+    submodules: Option<&str>,
     pos: Pos,
 ) -> EvalResult<Tree> {
-    let Some(mut tree) = commit_tree(ev, scm, root, rev, "source", false, None, true, false, pos)?
+    let local_ok = !ev.pure();
+    let Some(mut tree) = commit_tree(
+        ev, scm, root, rev, "source", false, submodules, local_ok, true, false, pos,
+    )?
     else {
         return Err(Error::boxed(
             ErrorKind::Io,

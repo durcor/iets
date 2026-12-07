@@ -393,6 +393,7 @@ fn a_git_root_with_submodules() {
     write(
         &repo.join("flake.nix"),
         r#"{
+  inputs.self.submodules = true;
   outputs = { self }: {
     value = builtins.readFile ./sub/data;
     info = builtins.toJSON (builtins.removeAttrs self.sourceInfo [ "outPath" ]);
@@ -426,6 +427,23 @@ fn a_git_root_with_submodules() {
         f.check(
             &format!("submodules: {attr}"),
             &format!("{r}?submodules=1#{attr}"),
+            &[],
+        );
+    }
+    f.check(
+        "submodules: declared local Gitlink",
+        &format!("{r}#value"),
+        &[],
+    );
+    let rev = stdout(&git(&repo, &["rev-parse", "HEAD"]));
+    let url = format!("git+file://{}", r.replace(' ', "%20"));
+    for query in [
+        "submodules=1".to_string(),
+        format!("submodules=1&rev={rev}"),
+    ] {
+        f.check(
+            "submodules: explicit local Git reference",
+            &format!("{url}?{query}#value"),
             &[],
         );
     }

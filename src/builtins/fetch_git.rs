@@ -142,7 +142,7 @@ pub(crate) fn tree(
             verify(args, rev.map(|r| (root, r)), shown, pos)?;
             Ok(tree)
         }
-        _ => from_commit(ev, args, url, workdir, pos),
+        _ => from_commit(ev, args, url, workdir, false, pos),
     }
 }
 
@@ -342,6 +342,7 @@ pub(crate) fn from_commit(
     args: &Attrs,
     url: &str,
     workdir: Option<&Path>,
+    local_root: bool,
     pos: Pos,
 ) -> EvalResult<Tree> {
     let git = scm::named("git").expect("iets knows git");
@@ -395,7 +396,9 @@ pub(crate) fn from_commit(
     // allows, which a submodule's URL would get around
     let local_ok = fetch::git::is_local(url) && !ev.confined();
     let lfs = bool_attr(args, "lfs").unwrap_or(false);
-    let tree = source::commit_tree(ev, git, &repo, &rev, name, export, r, local_ok, lfs, pos)?;
+    let tree = source::commit_tree(
+        ev, git, &repo, &rev, name, export, r, local_ok, local_root, lfs, pos,
+    )?;
     let Some(mut tree) = tree else {
         bail!(
             ErrorKind::Io,

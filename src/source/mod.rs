@@ -148,6 +148,7 @@ pub enum SourceRef {
         r#ref: Option<String>,
         subdir: String,
         shallow: bool,
+        submodules: bool,
     },
     /// A locked input: a `narHash` is known before anything is fetched, so
     /// the tree names itself and verifies itself.
@@ -199,10 +200,20 @@ pub fn tree(ev: &mut Evaluator, r: &SourceRef, pos: Pos) -> EvalResult<Tree> {
             scm,
             root,
             rev,
+            r#ref,
             subdir,
             shallow,
-            ..
-        } => local::commit_source(ev, *scm, root, rev, subdir, *shallow, pos),
+            submodules,
+        } => local::commit_source(
+            ev,
+            *scm,
+            root,
+            rev,
+            subdir,
+            *shallow,
+            submodules.then_some(r#ref.as_deref().unwrap_or("HEAD")),
+            pos,
+        ),
         SourceRef::Locked(attrs) => remote::locked(ev, attrs, pos),
     }
 }
