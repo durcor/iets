@@ -33,12 +33,14 @@ prints.
   without a `rev` is an error: iets resolves no reference of a root flake.
   With `shallow=1` beside a `rev`, `self.revCount` is missing, as in Nix,
   so a depth-1 clone works. `shallow` without a `rev` is an error, like
-  `ref`. Other query parameters, including `submodules` on a `git+file:`
-  root, are errors.
+  `ref`. A Git URL can also set `submodules=1`; other query parameters are
+  errors.
 - A Git flake can set `inputs.self.lfs = true` or `inputs.self.submodules = true`
   to include LFS objects or submodules in its own revision. Dirty flake roots
-  use the files in the checkout. Fetching a committed submodule from a local
-  filesystem URL requires impure evaluation.
+  use the files in the checkout. Pure evaluation can read a local-URL
+  submodule's recorded revision from its initialized checkout beneath the
+  selected local root. It does not fetch the local URL. Remote superprojects
+  cannot fetch host-local submodules.
 - **Submodules of a local Git working tree**: `.?submodules=1#attr`
   includes the checked-out submodules, nested ones too.
 - iets does not take these, so classic mode falls back to Nix on them:

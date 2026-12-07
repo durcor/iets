@@ -441,6 +441,7 @@ mod tests {
         let mut kept = None;
         for (index, level) in [0, 1, 0].into_iter().enumerate() {
             let session = Session::new();
+            session.nix_conf.set(crate::config::Config::empty()).unwrap();
             let _entered = session.enter();
             let sink = crate::sink::Sink::default();
             session.log.write_to(Box::new(sink.clone()));
