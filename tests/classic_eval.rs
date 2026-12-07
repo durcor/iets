@@ -1280,6 +1280,87 @@ fn internal_json_errors() {
     );
 }
 
+#[test]
+fn nix_verbosity_spelling_as_an_operand_stays_data() {
+    let s = store!();
+    let f = Farm::new(&s);
+    let file = s.write("verbosity-operand.nix", "{ value }: { result = value; }");
+    for value in ["-v", "--verbose", "-vv", "--quiet", "--debug"] {
+        for before in [false, true] {
+            let mut cmd = f.ours("nix");
+            cmd.env("IETS_NIX_FALLBACK", "never");
+            if before {
+                cmd.args(["--argstr", "value", value]);
+            }
+            cmd.arg("eval");
+            if !before {
+                cmd.args(["--argstr", "value", value]);
+            }
+            let o = cmd
+                .args([
+                    "--raw",
+                    "--log-format",
+                    "internal-json",
+                    "--file",
+                    file.to_str().unwrap(),
+                    "result",
+                ])
+                .output()
+                .unwrap();
+            let err = stderr(&o);
+            assert!(o.status.success(), "{value} before={before}: {err}");
+            assert_eq!(stdout(&o), value, "{err}");
+            assert!(!err.contains("falling back"), "{err}");
+        }
+    }
+}
+
+#[test]
+fn classic_quiet_preserves_stdout_and_errors_across_sessions() {
+    use iets::cli::run::{Host, run};
+
+    let home = tempfile::tempdir().unwrap();
+    let host = Host::default().env([
+        ("HOME", home.path().to_str().unwrap()),
+        ("XDG_CONFIG_HOME", home.path().to_str().unwrap()),
+        ("XDG_CONFIG_DIRS", "/nonexistent"),
+        ("NIX_CONF_DIR", "/nonexistent"),
+        ("NIX_USER_CONF_FILES", "/nonexistent"),
+        ("IETS_NIX_FALLBACK", "never"),
+    ]);
+    for name in ["nix", "nix-instantiate"] {
+        for flags in [vec!["--quiet"; 10], vec!["--debug", "--quiet", "-vv"]] {
+            let mut args = vec![name, "--log-format", "internal-json"];
+            args.extend(flags);
+            if name == "nix" {
+                args.push("eval");
+            } else {
+                args.push("--eval");
+            }
+            args.extend(["--expr", "6 * 7"]);
+            let value = run(&args, &host);
+            assert_eq!(
+                (value.rc, value.stdout.trim()),
+                (0, "42"),
+                "{}",
+                value.stderr
+            );
+            *args.last_mut().unwrap() = "throw \"verbosity-error-marker\"";
+            let failure = run(&args, &host);
+            assert_eq!(failure.rc, 1, "{}", failure.stderr);
+            assert!(failure.stdout.is_empty());
+            let errors = records(&failure.stderr);
+            assert!(
+                errors.iter().any(|r| r["level"] == 0
+                    && r["msg"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("verbosity-error-marker"))),
+                "{}",
+                failure.stderr
+            );
+        }
+    }
+}
 /// A flag or a setting with no effect: one warning that gives the reason,
 /// where Nix prints nothing. stdout and the exit code stay Nix's.
 #[test]
@@ -1294,19 +1375,6 @@ fn ignored_flags_and_settings() {
             .filter(|r| r["code"] == code)
             .collect()
     };
-    let vb = f.both(
-        "nix-instantiate",
-        &["--eval", "-v", "--verbose", "-E", "1 + 1"],
-    );
-    c.same("nix-instantiate -v --verbose", &vb);
-    c.check(
-        "-v is one warning with the reason",
-        once(
-            &stderr(&vb.ours),
-            "warning: '--verbose' is ignored: iets has one log level",
-        ),
-        stderr(&vb.ours),
-    );
     s.write(
         "nc/flake.nix",
         "{\n  nixConfig.extra-substituters = [ \"https://cache.invalid\" ];\n  outputs = { self }: { x = 1; };\n}\n",
@@ -1670,6 +1738,72 @@ in {
             &format!("derivation show {a:?} falls back"),
             why.contains("iets: falling back to nix:"),
             &why,
+        );
+    }
+}
+
+#[test]
+fn nix_terminal_defaults_follow_nix_tty_and_color_semantics() {
+    let Some(script) = e2e::which("script") else {
+        return;
+    };
+    let bin = hermetic::bin();
+    let expr = r#"builtins.warn "terminal-warning-marker" 43"#;
+    let args = [
+        "nix",
+        "eval",
+        "--json",
+        "--expr",
+        expr,
+        "--quiet",
+        "--quiet",
+        "--log-format",
+        "internal-json",
+        "--iets-option",
+        "nix-fallback",
+        "never",
+    ];
+    let quoted = std::iter::once(env!("CARGO_BIN_EXE_iets"))
+        .chain(args)
+        .map(|s| format!("'{}'", s.replace('\'', "'\\''")))
+        .collect::<Vec<_>>()
+        .join(" ");
+    for (term, color, tty, shown) in [
+        (Some("xterm"), None, true, false),
+        (Some("dumb"), None, true, true),
+        (None, None, true, true),
+        (Some("xterm"), Some("NO_COLOR"), true, true),
+        (Some("xterm"), Some("NOCOLOR"), true, true),
+        (Some("xterm"), None, false, true),
+    ] {
+        let mut cmd = if tty {
+            let mut c = bin.cmd_as(&script);
+            c.args(["-q", "-e", "-c", &quoted, "/dev/null"]);
+            c
+        } else {
+            let mut c = bin.cmd();
+            c.args(args);
+            c
+        };
+        cmd.env("IETS_CACHE", "0").env_remove("TERM");
+        if let Some(term) = term {
+            cmd.env("TERM", term);
+        }
+        if let Some(color) = color {
+            cmd.env(color, "");
+        }
+        let output = cmd.output().unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            stderr(&output)
+        );
+        assert!(output.status.success(), "{term:?}/{color:?}/{tty}: {text}");
+        assert!(text.contains("43"), "{text}");
+        assert_eq!(
+            text.contains("terminal-warning-marker"),
+            shown,
+            "{term:?}/{color:?}/{tty}: {text}"
         );
     }
 }

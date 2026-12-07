@@ -295,11 +295,11 @@ impl Renderer {
         while let Some(d) = todo.pop() {
             let held = self.parked.remove(&d).unwrap_or_default();
             self.stopped_count += held.stops;
-            for (verdict, lines, _) in held.said {
+            for (verdict, lines, at) in held.said {
                 if let Some(ok) = verdict {
                     self.tally(ok);
                 }
-                self.print(&lines);
+                self.print_said(verdict, &lines, at);
             }
             calls.extend(held.calls);
             let mine: Vec<String> = (self.deps.iter())
@@ -327,7 +327,7 @@ impl Renderer {
         if let Some(ok) = verdict {
             self.tally(ok);
         }
-        self.print(&lines);
+        self.print_said(verdict, &lines, at);
     }
 
     /// Counts a stopped build, once it may print.
@@ -457,7 +457,14 @@ impl Renderer {
             parts.join(" · "),
             fmt_duration(self.began.elapsed())
         );
-        self.print(&[l]);
+        self.print_at(
+            if self.failed_count > 0 {
+                crate::log::LVL_ERROR
+            } else {
+                crate::log::LVL_INFO
+            },
+            &[l],
+        );
     }
 
     /// The held builds that `release` would call a success.
@@ -522,7 +529,7 @@ impl Renderer {
                     fmt_duration(b.elapsed())
                 );
                 let l = self.sgr(DIM, &l);
-                self.say(&drv, None, vec![l]);
+                self.say_at(&drv, None, vec![l], Some(0));
                 continue;
             }
             self.verdicted.insert(drv);
@@ -547,6 +554,32 @@ impl Renderer {
         }
     }
 
+    fn print_said(&mut self, verdict: Option<bool>, lines: &[String], at: Option<usize>) {
+        if verdict == Some(false) {
+            self.print_at(crate::log::LVL_ERROR, lines);
+        } else if let Some(at) = at {
+            self.print(&lines[..at]);
+            self.print_at(crate::log::LVL_INFO, &lines[at..=at]);
+            self.print(&lines[at + 1..]);
+        } else {
+            self.print(lines);
+        }
+    }
+
+    /// Human status is leveled; builder logs and daemon-approved notes use
+    /// `write` unchanged, and failure blocks must never be classified by text.
+    fn print_at(&mut self, level: u64, lines: &[String]) {
+        if json() || self.sealed {
+            return;
+        }
+        for line in lines {
+            if let Some(text) = crate::log::format_at(level, line) {
+                let _ = writeln!(self.out, "{text}");
+            }
+        }
+        let _ = self.out.flush();
+    }
+
     fn write(&mut self, lines: &[String]) {
         if self.sealed {
             return;
@@ -562,12 +595,15 @@ impl Renderer {
     }
 
     fn line(&mut self, l: String) {
-        self.print(&[l]);
+        self.print_at(crate::log::LVL_INFO, &[l]);
     }
 
-    /// One line, outside any build: a plan note, a daemon message.
+    /// An already-filtered daemon line, relayed as Nix's `printError` does.
     pub fn note(&mut self, msg: &str) {
-        self.write(&[msg.to_string()]);
+        if let Some(text) = crate::log::format_at(crate::log::LVL_ERROR, msg) {
+            let _ = writeln!(self.out, "{text}");
+        }
+        let _ = self.out.flush();
     }
 
     pub fn event(&mut self, e: &BuildEvent) {
@@ -585,7 +621,7 @@ impl Renderer {
             Kind::Skipped { why } => {
                 if !self.style.quiet {
                     let l = self.sgr(DIM, &format!("· {} skipped: {why}", e.attr));
-                    self.say(&e.drv, None, vec![l]);
+                    self.say_at(&e.drv, None, vec![l], Some(0));
                 }
             }
         }
@@ -625,7 +661,7 @@ impl Renderer {
         // The verdict names the build, so a start line would repeat it.
         if !self.style.quiet && self.style.mode == Mode::Ci {
             let l = format!("▶ building {}", e.attr);
-            self.say(&e.drv, None, vec![l]);
+            self.say_at(&e.drv, None, vec![l], Some(0));
         }
     }
 
@@ -665,7 +701,7 @@ impl Renderer {
                 if daemon {
                     self.note(&text);
                 } else if !self.style.quiet {
-                    self.line(text);
+                    self.print(&[text]);
                 }
                 return;
             }
@@ -916,9 +952,7 @@ impl Renderer {
             out.extend(body);
             out.push("::endgroup::".into());
         } else if ok {
-            // the verdict closes the block: a build that has printed a ✔ must
-            // not keep talking. Folding needs it first, and so does a failure,
-            // whose head is what a reader scrolls back to.
+            // A success verdict closes its log block, when it is visible.
             out.extend(body);
             at = out.len();
             out.push(verdict);
@@ -1158,6 +1192,73 @@ pub(super) mod tests {
 
     fn ev(kind: Kind) -> BuildEvent {
         BuildEvent::new("checks.x.a", "/nix/store/a.drv", kind, Duration::ZERO)
+    }
+
+    #[test]
+    fn quiet_hides_status_but_preserves_builder_logs_and_failure_verdicts() {
+        let session = Session::new();
+        let _entered = session.enter();
+        crate::log::set_verbosity(0);
+        let (mut r, s) = ci(false);
+        r.event(&ev(Kind::Started));
+        r.event(&ev(Kind::Log(b"builder output".to_vec())));
+        r.event(&ev(Kind::Built {
+            outputs: BTreeMap::new(),
+        }));
+        let success = text(&s);
+        assert!(
+            !success.contains("▶ building") && !success.contains("✔"),
+            "{success}"
+        );
+        assert!(success.contains("builder output"), "{success}");
+
+        let (mut r, s) = ci(false);
+        r.event(&ev(Kind::Started));
+        r.event(&ev(Kind::Log(b"failure context".to_vec())));
+        r.event(&ev(Kind::Failed {
+            reason: "builder exited 7".into(),
+            log_tail: vec![],
+        }));
+        r.finish();
+        let failure = text(&s);
+        assert!(
+            failure.contains("✘  checks.x.a failed") && failure.contains("builder exited 7"),
+            "{failure}"
+        );
+        assert!(failure.contains("failure context"), "{failure}");
+    }
+
+    #[test]
+    fn quiet_relay_keeps_daemon_approved_messages_without_a_level() {
+        let session = Session::new();
+        let _entered = session.enter();
+        crate::log::set_verbosity(0);
+        let (mut r, s) = ci(false);
+        r.note("server-approved diagnostic");
+        assert_eq!(text(&s), "server-approved diagnostic\n");
+        crate::log::set_format("internal-json").unwrap();
+        r.note("another daemon message");
+        let raw = String::from_utf8(s.0.lock().unwrap().clone()).unwrap();
+        let record = raw.lines().last().unwrap().strip_prefix("@nix ").unwrap();
+        let v: serde_json::Value = serde_json::from_str(record).unwrap();
+        assert_eq!(v["msg"], "another daemon message");
+        assert_eq!(v["level"], 0);
+    }
+
+    #[test]
+    fn quiet_does_not_filter_late_or_streaming_builder_log_bytes() {
+        let session = Session::new();
+        let _entered = session.enter();
+        crate::log::set_verbosity(0);
+        let (mut r, s) = ci(false);
+        r.event(&ev(Kind::Log(b"late builder output".to_vec())));
+        r.event(&ev(Kind::Started));
+        r.running.get_mut("/nix/store/a.drv").unwrap().streaming = true;
+        r.event(&ev(Kind::Log(b"live builder output".to_vec())));
+        let text = text(&s);
+        assert!(text.contains("late builder output"), "{text}");
+        assert!(text.contains("live builder output"), "{text}");
+        assert!(!text.contains("▶ building"), "{text}");
     }
 
     #[test]

@@ -325,7 +325,7 @@ pub fn run_reported<T: Send + 'static>(
 }
 
 fn stacks<R>(e: StackError) -> R {
-    log::line(&format!("iets: {e}"));
+    log::msg(0, &format!("iets: {e}"));
     session::exit(1)
 }
 

@@ -11,8 +11,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use super::{
-    Argv, Common, building, check_file, common_flag, develop, drvshow, eval_config, fallback, fmt,
-    local, lookup_file_arg, run, settings, shell_settings, store_given,
+    Argv, Common, attached_max_jobs, building, check_file, common_flag, develop, drvshow,
+    eval_config, fallback, fmt, local, lookup_file_arg, run, settings, shell_settings, store_given,
+    verbose_cluster,
 };
 use crate::api::build::{self, Dispatch, Root};
 use crate::api::{self, flake, installable};
@@ -51,10 +52,14 @@ const GLOBALS: &[(&str, usize)] = &[
     ("--verbose", 0),
     ("-v", 0),
     ("--quiet", 0),
+    ("--debug", 0),
     ("-k", 0),
 ];
 
 pub(crate) fn global_arity(s: &str) -> Option<usize> {
+    if verbose_cluster(s) || attached_max_jobs(s).is_some() {
+        return Some(0);
+    }
     let listed = GLOBALS.iter().find(|(f, _)| *f == s).map(|(_, n)| *n);
     listed.or_else(|| config::flag(s).map(|(_, v)| usize::from(v.is_none())))
 }
@@ -529,6 +534,7 @@ fn dev_env_main(argv: &[String], rest: &[String]) -> i32 {
         Outcome::Failed(code) => code,
         Outcome::Unsupported(reason) => fallback(NAME, argv, &reason),
     }
+
 }
 
 /// The value one installable names: an attribute of the `--expr`/`--file`
@@ -804,5 +810,55 @@ mod tests {
         assert!(n.c.flags.overrides.contains(&set));
         let before = args(&["--flake-registry", "", "eval", "--expr", "1"]);
         assert_eq!(find_sub(&before), Ok(2));
+    }
+
+    #[test]
+    fn verbosity_order_crosses_the_subcommand_without_changing_operands() {
+        for (before, after, expected) in [
+            (vec!["--debug"], vec!["--quiet"], 5),
+            (vec!["--quiet"], vec!["--debug"], 6),
+            (vec!["-vvvvvvvv"], vec!["--quiet"], 6),
+            (vec!["--quiet"; 9], vec!["-vv"], 2),
+        ] {
+            let session = crate::session::Session::new();
+            let sink = crate::sink::Sink::default();
+            session.log.write_to(Box::new(sink.clone()));
+            let _entered = session.enter();
+            let mut argv = args(&before);
+            argv.extend(args(&["--argstr", "value", "--debug", "eval"]));
+            argv.extend(args(&after));
+            argv.extend(args(&["--expr", "{ value }: value"]));
+            let k = find_sub(&argv).unwrap();
+            assert_eq!(argv.remove(k), "eval");
+            let n = parse_eval(&argv).unwrap();
+            assert!(
+                matches!(&n.c.flags.args[0], (name, crate::api::ArgKind::Str(value))
+                if name == "value" && value == "--debug")
+            );
+            for level in 0..=7 {
+                crate::log::msg(level, &format!("message{level}"));
+            }
+            let text = sink.text();
+            for level in 0..=7 {
+                assert_eq!(
+                    text.contains(&format!("message{level}")),
+                    level <= expected,
+                    "{before:?} eval {after:?}: {text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn verbosity_does_not_expand_unrelated_clusters_or_expression_operands() {
+        let session = crate::session::Session::new();
+        let _entered = session.enter();
+        for flag in ["-vq", "-vL", "-v=2", "-vvx"] {
+            assert!(find_sub(&args(&[flag, "eval"])).is_err());
+            assert!(parse_eval(&args(&[flag, "--expr", "1"])).is_err());
+        }
+        let n = parse_eval(&args(&["--expr", "--quiet"])).unwrap();
+        assert_eq!(n.expr.as_deref(), Some("--quiet"));
+        assert_eq!(crate::log::verbosity(), 3);
     }
 }

@@ -89,7 +89,6 @@ impl JobsArgs {
         !self.worker && self.max_memory > 0 && !cfg!(target_os = "wasi")
     }
 }
-
 fn parse_jobs_args(argv: &[String]) -> (JobsArgs, EvalArgs) {
     let mut j = JobsArgs {
         opts: Opts {
@@ -164,7 +163,8 @@ fn parse_jobs_args(argv: &[String]) -> (JobsArgs, EvalArgs) {
             // The collector shields forwarded operands from global option parsing.
             "--" if flag == 1 && argv.first().is_some_and(|arg| arg == "--worker") => {}
             "--quiet" => j.quiet = true,
-            "--verbose" | "--debug" => ignored::flag(s, ignored::ONE_LOG_LEVEL),
+            "--verbose" => log::increase_verbosity(),
+            "--debug" => log::set_verbosity(log::LVL_DEBUG),
             "--override-input" | "--override-flake" => unsupported(
                 s,
                 "iets evaluates locked flakes only; an override makes the lock file incomplete",
@@ -668,4 +668,64 @@ fn jobs_collector(
         }
     }
     jobs_finish(&emitter, j, conn.as_mut(), None, t0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(argv: &[&str]) -> Vec<String> {
+        argv.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn jobs_verbosity_changes_actual_messages_without_redefining_quiet() {
+        for (flags, threshold, quiet) in [
+            (vec!["--verbose"], 4, false),
+            (vec!["--verbose"; 10], 7, false),
+            (vec!["--debug"], 6, false),
+            (vec!["--debug", "--verbose"], 7, false),
+            (vec!["--verbose", "--verbose", "--debug"], 6, false),
+            (vec!["--quiet"], 3, true),
+            (vec!["--quiet", "--debug"], 6, true),
+        ] {
+            let session = Session::new();
+            let sink = crate::sink::Sink::default();
+            session.log.write_to(Box::new(sink.clone()));
+            let _entered = session.enter();
+            let (j, _) = parse_jobs_args(&args(&flags));
+            assert_eq!(j.quiet, quiet);
+            for level in 0..=7 {
+                log::msg(level, &format!("jobs-message{level}"));
+            }
+            let text = sink.text();
+            for level in 0..=7 {
+                assert_eq!(
+                    text.contains(&format!("jobs-message{level}")),
+                    level <= threshold,
+                    "{flags:?}: {text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn jobs_shared_operands_are_not_reparsed_as_command_flags() {
+        for value in ["--verbose", "--debug", "--quiet", "--arg-from-stdin"] {
+            let session = Session::new();
+            let _entered = session.enter();
+            help::set_command("eval-jobs");
+            let argv = args(&["--argstr", "value", value, "--expr", "--verbose"]);
+            let (mut j, a) = parse_jobs_args(&argv);
+            assert!(!j.quiet);
+            assert_eq!(log::verbosity(), 3);
+            assert!(matches!(&a.input, Some(Input::Expr(e)) if e == "--verbose"));
+            assert!(matches!(&a.args[0], (name, crate::api::ArgKind::Str(v))
+                if name == "value" && v == value));
+            assert_eq!(
+                worker_argv(&argv, &mut j),
+                [vec!["--".to_string()], argv].concat()
+            );
+        }
+    }
 }

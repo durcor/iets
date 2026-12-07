@@ -874,8 +874,10 @@ impl Lints {
         origin.counted.extend(tree);
         let mut g = self.shared.emitted.lock().unwrap();
         let (shown, record) = log::lint(&line, site);
-        g.pending.extend_from_slice(shown.as_bytes());
-        g.pending.push(b'\n');
+        if log::enabled(log::LVL_WARN) {
+            g.pending.extend_from_slice(shown.as_bytes());
+            g.pending.push(b'\n');
+        }
         g.records.push(record);
         if g.pending.len() >= FLUSH_AT {
             g.flush();
@@ -1170,6 +1172,32 @@ mod flake_cases;
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn quiet_collection_preserves_cache_records_without_queuing_stderr() {
+        let session = Session::new();
+        let _entered = session.enter();
+        log::set_verbosity(0);
+        let mut lints = Lints::default();
+        let line = "warning: [url-literal] URL literal";
+        assert!(lints.record(Finding {
+            sites: lints.shared.sites.clone(),
+            id: LintId::UrlLiteral,
+            pos: Pos::NONE,
+            line: line.to_string(),
+            site: None,
+            tree: None,
+        }));
+        assert!(lints.shared.emitted.lock().unwrap().pending.is_empty());
+        let records = lints.records();
+        assert_eq!(records.len(), 1);
+        assert!(log::replay_lints(records[0].as_bytes()).is_empty());
+        log::set_verbosity(1);
+        assert_eq!(
+            log::replay_lints(records[0].as_bytes()),
+            format!("{line}\n").as_bytes()
+        );
+    }
 
     /// A `/tmp/iets.toml` must not set a lint level for a project below it:
     /// the walk stops at the root, and the file is untrusted input.
