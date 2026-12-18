@@ -14,7 +14,6 @@
 //! so the same upload runs over the worker protocol and over `grpc://`.
 
 use std::collections::{HashMap, HashSet};
-use std::slice;
 use std::time::{Duration, Instant};
 
 use crate::builtins::derivation::DrvInfo;
@@ -26,7 +25,7 @@ use crate::remote::event::Event;
 use crate::remote::plan::{self, Locator, Node, Object, Plan};
 use crate::store::locate;
 use crate::store::path::StorePath;
-use crate::store::source::{SourceKind, SourceOrigin};
+
 
 use super::backend::{Backend, Drv, Phase};
 
@@ -102,13 +101,15 @@ impl Uploader for PlanUpload<'_> {
         let t0 = Instant::now();
         let plan = self.plan;
         let mut queried = 0;
-        let valid = answered
-            .as_ref()
+        let answered = answered
             .filter(|(asked, _)| asked == roots)
             .map(|(_, valid)| valid);
-        let missing = plan.query_missing(roots, valid, &mut |paths| {
+        let mut valid = answered.clone().unwrap_or_default();
+        let missing = plan.query_missing(roots, answered.as_ref(), &mut |paths| {
             queried += paths.len();
-            b.query_valid(&paths.iter().collect::<Vec<_>>(), on_event)
+            let held = b.query_valid(&paths.iter().collect::<Vec<_>>(), on_event)?;
+            valid.extend(held.iter().cloned());
+            Ok(held)
         })?;
         let (fetched, missing_sources): (Vec<StorePath>, Vec<StorePath>) = plan
             .sources
@@ -123,9 +124,12 @@ impl Uploader for PlanUpload<'_> {
             .collect();
 
         let t1 = Instant::now();
-        let resolved = plan.resolve(&missing_sources, self.locate)?;
+        let resolved = plan.resolve(&missing_sources, self.locate, &valid, &mut |paths| {
+            queried += paths.len();
+            b.query_valid(&paths.iter().collect::<Vec<_>>(), on_event)
+        })?;
         b.note_upload(Phase {
-            missing: missing_sources.len() + missing_drvs.len(),
+            missing: resolved.objects.len() + resolved.substitute.len() + missing_drvs.len(),
             resolve: t1.elapsed(),
             resolve_paths: resolved.objects.len(),
             store_sources: resolved.store_sources,
@@ -137,7 +141,8 @@ impl Uploader for PlanUpload<'_> {
         })?;
         let mut bytes = b.add_fetched(&fetched, on_event)?;
 
-        let missing = registration_order(resolved.objects.iter().chain(missing_drvs));
+        let objects: Vec<&Object> = resolved.objects.iter().chain(missing_drvs).collect();
+        let missing = plan::order_objects(&objects);
         bytes += b.add_objects(&missing, on_event)?;
         Ok(Stats {
             batches: 1,
@@ -171,36 +176,6 @@ impl Uploader for PlanUpload<'_> {
     }
 }
 
-/// Text sources can reference derivations, so neither kind can always go first.
-fn registration_order<'a>(objects: impl Iterator<Item = &'a Object>) -> Vec<&'a Object> {
-    let mut pending: HashMap<&StorePath, &Object> = objects.map(|o| (o.store_path(), o)).collect();
-    let roots: Vec<_> = pending.keys().copied().collect();
-    let mut ordered = Vec::with_capacity(pending.len());
-    let mut stack = Vec::new();
-    for root in roots {
-        stack.push((root, None));
-        while let Some((path, done)) = stack.pop() {
-            if let Some(object) = done {
-                ordered.push(object);
-                continue;
-            }
-            let Some(object) = pending.remove(path) else {
-                continue;
-            };
-            stack.push((path, Some(object)));
-            let references = match object {
-                Object::Drv { references, .. }
-                | Object::Source {
-                    kind: SourceKind::Text { references },
-                    ..
-                } => references,
-                _ => continue,
-            };
-            stack.extend(references.iter().map(|p| (p, None)));
-        }
-    }
-    ordered
-}
 
 /// The incremental one: the evaluation's tables plus what the builder is
 /// already known to hold.
@@ -234,16 +209,6 @@ impl StreamUpload {
         })?;
         Ok((drvs, srcs))
     }
-
-    /// Where to read a source and how it was addressed: from the evaluation,
-    /// else from the local store, else `None` and the builder substitutes it.
-    fn source_info(&self, p: &StorePath) -> Result<Option<SourceOrigin>> {
-        if let Some(origin) = self.sources.origin(p) {
-            return Ok(Some(origin));
-        }
-        let found = locate::locate_in_store(slice::from_ref(p), &HashMap::new())?;
-        Ok(found.into_iter().next().flatten())
-    }
 }
 
 impl Uploader for StreamUpload {
@@ -269,31 +234,31 @@ impl Uploader for StreamUpload {
         let valid = b.query_valid(&paths, on_event)?;
 
         let t1 = Instant::now();
-        let mut objects: Vec<Object> = Vec::new();
-        let mut substitute: Vec<StorePath> = Vec::new();
-        let mut fetched: Vec<StorePath> = Vec::new();
-        for p in &srcs {
-            if valid.contains(p.base_name()) {
-                continue;
-            }
-            if self.sources.fetched(p).is_some() {
-                fetched.push(p.clone());
-                continue;
-            }
-            match self.source_info(p).map_err(Error::local)? {
-                Some(info) => objects.push(
-                    Object::source(p.clone(), info)
-                        .map_err(|e| Error::io(format!("cannot dump '{p}'"), e).local())?,
-                ),
-                None => substitute.push(p.clone()),
-            }
-        }
+        let (fetched, missing_sources): (Vec<StorePath>, Vec<StorePath>) = srcs
+            .iter()
+            .filter(|p| !valid.contains(p.base_name()))
+            .cloned()
+            .partition(|p| self.sources.fetched(p).is_some());
+        let locate = |paths: &[StorePath]| {
+            locate::locate_in_store(paths, &HashMap::new(), &crate::session::Session::current())
+        };
+        let resolved = plan::resolve_sources(
+            &missing_sources,
+            &|p| self.sources.origin(p),
+            &locate,
+            &|p| self.valid.contains(p) || valid.contains(p.base_name()),
+            &mut |paths| {
+                st.queried += paths.len();
+                b.query_valid(&paths.iter().collect::<Vec<_>>(), on_event)
+            },
+        ).map_err(Error::local)?;
+        let mut objects = resolved.objects;
         let missing_drvs = drvs
             .iter()
             .filter(|(p, _, _)| !valid.contains(p.base_name()))
             .count();
         b.note_upload(Phase {
-            missing: objects.len() + substitute.len() + missing_drvs,
+            missing: objects.len() + resolved.substitute.len() + missing_drvs,
             resolve: t1.elapsed(),
             resolve_paths: objects.len(),
             // A streamed batch never prints `--timings`.
@@ -302,8 +267,8 @@ impl Uploader for StreamUpload {
 
         // A path registers only once its references are valid, so the
         // substituted sources must land before the drvs that name them.
-        st.substituted = substitute.len();
-        b.substitute(&substitute, on_event)?;
+        st.substituted = resolved.substitute.len();
+        b.substitute(&resolved.substitute, on_event)?;
         let fetched = closure::missing(&fetched, &|p| self.sources.fetched(p), &mut |ps| {
             b.query_valid(ps, on_event)
         })?;
@@ -315,9 +280,12 @@ impl Uploader for StreamUpload {
             }
             objects.push(Object::drv(path.clone(), aterm.clone(), references.clone()));
         }
-        let refs = registration_order(objects.iter());
-        st.bytes += b.add_objects(&refs, on_event)?;
-        st.added = fetched.len() + objects.len();
+        let refs: Vec<&Object> = objects.iter().collect();
+        let ordered = plan::order_objects(&refs);
+        st.bytes += b.add_objects(&ordered, on_event)?;
+        st.added = fetched.len() + ordered.len();
+        self.valid.extend(objects.iter().map(|o| o.store_path().clone()));
+        self.valid.extend(resolved.substitute);
         self.valid.extend(srcs);
         self.valid.extend(drvs.into_iter().map(|d| d.0));
         st.time = t0.elapsed();

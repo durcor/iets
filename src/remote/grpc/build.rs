@@ -28,14 +28,14 @@ use crate::session;
 use crate::store::drv::Derivation;
 use crate::store::nar::restore_path;
 use crate::store::path::StorePath;
-use crate::store::source::SourceKind;
 
 use super::super::copy::topo_sort;
 use super::super::event::{Event, Log, Phase};
+use super::super::path_info::PathInfo;
 use super::super::plan::{Object, Plan};
 use super::super::worker::Connection;
 use super::super::worker::wire::{write_object, write_u64};
-use super::drvwire::{BUILD_PROTOCOL, BuildResult, PathInfo, write_basic_derivation};
+use super::drvwire::{BUILD_PROTOCOL, BuildResult, write_basic_derivation};
 use super::sched::{Answer, Sched};
 use super::{Client, Headers, c_request, first_line, gone_away, proto};
 
@@ -169,6 +169,7 @@ struct ChunkShip {
     tx: tokio::sync::mpsc::Sender<proto::AddMultipleChunk>,
     buf: Vec<u8>,
     sent: Arc<AtomicU64>,
+    check_sigs: bool,
 }
 
 /// pump.hh:`kChunkSize`.
@@ -178,11 +179,12 @@ impl ChunkShip {
     fn new(
         tx: tokio::sync::mpsc::Sender<proto::AddMultipleChunk>,
         sent: Arc<AtomicU64>,
+        check_sigs: bool,
     ) -> io::Result<Self> {
         // store.cc reads the flags from this first, uncompressed message.
         tx.blocking_send(proto::AddMultipleChunk {
             repair: false,
-            check_sigs: true,
+            check_sigs,
             data: Vec::new(),
         })
         .map_err(|_| closed())?;
@@ -190,6 +192,7 @@ impl ChunkShip {
             tx,
             buf: Vec::with_capacity(CHUNK + (1 << 16)),
             sent,
+            check_sigs,
         })
     }
 
@@ -202,7 +205,7 @@ impl ChunkShip {
         self.tx
             .blocking_send(proto::AddMultipleChunk {
                 repair: false,
-                check_sigs: true,
+                check_sigs: self.check_sigs,
                 data,
             })
             .map_err(|_| closed())
@@ -227,9 +230,19 @@ impl Write for ChunkShip {
 /// count, then each `ValidPathInfo` at 1.16 followed by its NAR), from the same
 /// `write_object` the worker transport uses. Like the C++ sink, the stream is
 /// flushed once, at the end; the reader decodes a partial frame fine.
-/// `check_sigs`: a `fetchClosure` path may be input-addressed, so only its
-/// narinfo's signatures vouch for it; CA sources and drvs need none.
+/// A fetched closure always keeps signature checks. Registered source copies
+/// use the daemon's existing trusted-client copy policy, in separate batches.
 pub fn add_multiple(c: &mut Client, objects: &[&Object], t: &mut Timings) -> Result<u64> {
+    let mut bytes = 0;
+    for batch in objects.chunk_by(|a, b| {
+        matches!(a, Object::Stored { .. }) == matches!(b, Object::Stored { .. })
+    }) {
+        bytes += add_multiple_batch(c, batch, t)?;
+    }
+    Ok(bytes)
+}
+
+fn add_multiple_batch(c: &mut Client, objects: &[&Object], t: &mut Timings) -> Result<u64> {
     let deadline = Instant::now() + Duration::from_secs(c.cfg.connect_timeout);
     let mut pause = Duration::from_millis(500);
     loop {
@@ -260,6 +273,7 @@ fn upload(
     let mut stub = c.stub.clone();
     let rt = &c.rt;
     let n = objects.len();
+    let check_sigs = !matches!(objects.first(), Some(Object::Stored { .. }));
     plan::prehash_drvs(objects);
     let sent = Arc::new(AtomicU64::new(0));
     thread::scope(|s| {
@@ -267,7 +281,7 @@ fn upload(
             let tx = tx.clone();
             let sent = Arc::clone(&sent);
             s.spawn(session::bind(move || -> io::Result<()> {
-                let ship = ChunkShip::new(tx, sent)?;
+                let ship = ChunkShip::new(tx, sent, check_sigs)?;
                 let mut enc = zstd::stream::write::Encoder::new(ship, 1)?;
                 write_u64(&mut enc, n as u64)?;
                 for o in objects {
@@ -602,17 +616,8 @@ impl Objects {
                 continue;
             }
             stack.push((name, true));
-            let references = match o {
-                Object::Drv { references, .. }
-                | Object::Source {
-                    kind: SourceKind::Text { references },
-                    ..
-                } => references,
-                Object::Closure { fetched, .. } => &fetched.info.references,
-                _ => continue,
-            };
-            for r in references {
-                stack.push((r.base_name(), false));
+            for reference in o.reference_names() {
+                stack.push((reference, false));
             }
         }
         out
@@ -875,7 +880,7 @@ mod tests {
     fn upload_chunks_always_request_signature_checks() {
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
         let sent = Arc::new(AtomicU64::new(0));
-        let mut ship = ChunkShip::new(tx, Arc::clone(&sent)).unwrap();
+        let mut ship = ChunkShip::new(tx, Arc::clone(&sent), true).unwrap();
         let first = rx.try_recv().unwrap();
         assert!(first.check_sigs);
         assert!(!first.repair);
@@ -999,6 +1004,46 @@ mod tests {
                 .collect::<Vec<_>>(),
             [&leaf, &text, &drv]
         );
+    }
+
+    #[test]
+    fn retry_closure_follows_stored_and_eval_text_references() {
+        use crate::store::source::{SourceOrigin, SrcPath};
+
+        let a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-a";
+        let b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-b";
+        let text = StorePath::from_base_name("cccccccccccccccccccccccccccccccc-text").unwrap();
+        let root = StorePath::from_base_name("dddddddddddddddddddddddddddddddd-root.drv").unwrap();
+        let stored = Object::Stored {
+            at: SrcPath::fs("/unused", None),
+            info: info(a, &[a, b]),
+        };
+        let leaf = Object::Stored {
+            at: SrcPath::fs("/unused", None),
+            info: info(b, &[]),
+        };
+        let text_object = Object::source(
+            text.clone(),
+            SourceOrigin::text(
+                b"pinned output".to_vec(),
+                BTreeSet::from([stored.store_path().clone()]),
+            ),
+        )
+        .unwrap();
+        let drv = Object::drv(
+            root.clone(),
+            Arc::new(Vec::new()),
+            BTreeSet::from([text.clone()]),
+        );
+        let unrelated = Object::Stored {
+            at: SrcPath::fs("/unused", None),
+            info: info("ffffffffffffffffffffffffffffffff-unrelated", &[]),
+        };
+        let mut objects = Objects::default();
+        objects.extend(&[&drv, &stored, &unrelated, &text_object, &leaf]);
+        let closure = objects.closure(&root);
+        let names: Vec<_> = closure.iter().map(|o| o.store_path().base_name()).collect();
+        assert_eq!(names, [b, a, text.base_name(), root.base_name()]);
     }
 
     #[test]

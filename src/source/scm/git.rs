@@ -294,6 +294,7 @@ fn common_dir(root: &Path) -> Option<PathBuf> {
         Ok(text) => Some(dir.join(text.trim_end())),
         Err(_) => Some(dir),
     }
+
 }
 
 /// The bytes of each blob in `oids`, in order, read by several `git cat-file
@@ -331,6 +332,27 @@ fn cat_blobs(root: &Path, oids: &[&[u8]]) -> Result<Option<Vec<Vec<u8>>>, String
     Ok(Some(all))
 }
 
+/// A `.gitmodules` mountpoint is lexical and must stay within its checkout.
+fn submodule_path(bytes: &[u8]) -> Result<PathBuf, String> {
+    use std::path::Component;
+
+    let path = Path::new(OsStr::from_bytes(bytes));
+    let invalid = || format!("iets: invalid submodule path '{}'", path.display());
+    let mut normalized = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::Normal(p) => normalized.push(p),
+            Component::CurDir => {}
+            Component::ParentDir if normalized.pop() => {}
+            _ => return Err(invalid()),
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        return Err(invalid());
+    }
+    Ok(normalized)
+}
+
 /// A submodule at a revision (git-utils.cc:GitRepoImpl::getSubmodules).
 pub struct Submodule {
     pub path: Vec<u8>,
@@ -362,15 +384,16 @@ pub fn submodules_at(root: &Path, rev: &str) -> Result<Vec<Submodule>, String> {
         };
         if let Some(key) = entry[..nl].strip_prefix(b"submodule.") {
             let value = String::from_utf8_lossy(&entry[nl + 1..]).into_owned();
-            entries.insert(key.to_vec(), value);
+            entries.entry(key.to_vec()).or_insert(value);
         }
     }
-    let paths: Vec<(&[u8], &String)> = entries
+    let paths: Vec<_> = entries
         .iter()
         .filter_map(|(k, v)| Some((k.strip_suffix(b".path")?, v)))
-        .collect();
+        .map(|(name, path)| submodule_path(path.as_bytes()).map(|p| (name, p)))
+        .collect::<Result<_, _>>()?;
     let mut args = vec!["ls-tree", "-z", rev, "--"];
-    args.extend(paths.iter().map(|(_, p)| p.as_str()));
+    args.extend(paths.iter().filter_map(|(_, p)| p.to_str()));
     let ls = git(&quiet, root, &args)?;
     let gitlinks: HashMap<&[u8], &[u8]> = ls
         .split(|&b| b == 0)
@@ -391,8 +414,8 @@ pub fn submodules_at(root: &Path, rev: &str) -> Result<Vec<Submodule>, String> {
         .iter()
         .filter_map(|(name, path)| {
             Some(Submodule {
-                rev: String::from_utf8_lossy(gitlinks.get(path.as_bytes())?).into_owned(),
-                path: path.as_bytes().to_vec(),
+                rev: String::from_utf8_lossy(gitlinks.get(path.as_os_str().as_bytes())?).into_owned(),
+                path: path.as_os_str().as_bytes().to_vec(),
                 url: field(name, b".url"),
                 branch: field(name, b".branch"),
             })
@@ -612,7 +635,9 @@ impl Scm for Git {
                 continue;
             };
             if let Some(name) = key.strip_suffix(b".path") {
-                paths.insert(name, root.join(OsStr::from_bytes(value)));
+                if let std::collections::hash_map::Entry::Vacant(entry) = paths.entry(name) {
+                    entry.insert(root.join(submodule_path(value)?));
+                }
             } else if let Some(name) = key.strip_suffix(b".url")
                 && !value.is_empty()
             {

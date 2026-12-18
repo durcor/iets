@@ -19,9 +19,8 @@ use crate::provenance::Provenance;
 use crate::remote::plan;
 use crate::remote::worker::Missing;
 use crate::settings;
-use crate::store::locate::locate_in_store;
+use crate::store::locate::{LocatedSource, locate_in_store};
 use crate::store::path::StorePath;
-use crate::store::source::SourceOrigin;
 use crate::syntax::symbol::FxHashMap;
 
 // What `Dispatch::open` takes, so a caller above this line can name it all
@@ -253,8 +252,14 @@ pub fn drvs_in_dir(dir: &Path) -> Result<FxHashMap<StorePath, DrvInfo>> {
 /// The plan's locator with no `--source` overrides: for a command that drives
 /// the upload on a connection of its own because it goes on to speak the
 /// worker protocol itself (`nix-shell`, `print-dev-env`).
-pub fn locate_store(paths: &[StorePath]) -> Result<Vec<Option<SourceOrigin>>> {
-    locate_in_store(paths, &HashMap::new())
+/// Stored paths carry complete metadata in [`LocatedSource::Stored`], including
+/// input-addressed outputs and their original signatures. Only unavailable
+/// paths return `None`; malformed metadata returns an error. The upload plan
+/// discovers runtime references and clears `ultimate` when copying.
+/// Metadata and bytes share a provider; cached NAR accessors remain replayable
+/// for both worker uploads and gRPC retries without relabeling stored identity.
+pub fn locate_store(paths: &[StorePath]) -> Result<Vec<Option<LocatedSource>>> {
+    locate_in_store(paths, &HashMap::new(), &crate::session::Session::current())
 }
 
 /// A planned closure, the connection that carries it, and the builds.
@@ -300,21 +305,27 @@ impl Dispatch {
 
     /// Uploads what `batch` needs and builds it in one op.
     pub fn submit(&mut self, batch: Vec<Target>) -> Result<Vec<Outcome>> {
-        let locate = |paths: &[StorePath]| locate_in_store(paths, &self.overrides);
+        let locate = |paths: &[StorePath]| {
+            locate_in_store(paths, &self.overrides, &crate::session::Session::current())
+        };
         let mut up = PlanUpload::new(&self.plan, &locate);
         self.d.submit(&mut up, batch)
     }
 
     /// `--no-build`: register the closure and stop.
     pub fn upload_only(&mut self, roots: &[StorePath]) -> Result<()> {
-        let locate = |paths: &[StorePath]| locate_in_store(paths, &self.overrides);
+        let locate = |paths: &[StorePath]| {
+            locate_in_store(paths, &self.overrides, &crate::session::Session::current())
+        };
         let mut up = PlanUpload::new(&self.plan, &locate);
         self.d.upload_only(&mut up, roots)
     }
 
     /// `--dry-run`: what building `targets` would build and fetch.
     pub fn missing(&mut self, targets: &[Target]) -> Result<Missing> {
-        let locate = |paths: &[StorePath]| locate_in_store(paths, &self.overrides);
+        let locate = |paths: &[StorePath]| {
+            locate_in_store(paths, &self.overrides, &crate::session::Session::current())
+        };
         let mut up = PlanUpload::new(&self.plan, &locate);
         self.d.missing(&mut up, targets)
     }

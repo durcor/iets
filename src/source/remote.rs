@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -26,6 +26,7 @@ use crate::fetch::spool;
 use crate::flake::flakeref;
 use crate::log;
 use crate::remote::event;
+use crate::remote::path_info::PathInfo;
 use crate::remote::worker::{Connection, Transport};
 use crate::session::Session;
 use crate::store::hash::{Hash, HashAlgo, HashFormat, Hasher};
@@ -384,6 +385,7 @@ struct Validity {
 }
 
 impl Validity {
+
     /// `None` when there is no local daemon to ask. The first query also asks
     /// about `more`, which the evaluation is likely to ask about next.
     fn registered(
@@ -513,6 +515,143 @@ fn hashes_to(path: &Path, method: IngestionMethod, hash: &Hash) -> bool {
         }
     };
     got.is_ok_and(|g| g == *hash)
+}
+
+/// Reuses an immutable, verified local snapshot of a declared locked path input.
+/// The caller must authorize the original location before reaching this lookup.
+/// Unlike `valid_in_store`, this needs the registered NAR metadata as well as
+/// validity: neither a hash-shaped directory name nor a full mutable-tree hash
+/// is a substitute for the source identity and upload size.
+pub(crate) fn path_snapshot(ev: &mut Evaluator, hash: &Hash, pos: Pos) -> EvalResult<bool> {
+    let fail = |e: String| Error::boxed(ErrorKind::Io, e, pos);
+    let sp = treestore::store_path("source", hash).map_err(|e| fail(e.to_string()))?;
+    let full = sp.to_full_string();
+    if let Some(entry) = treestore::get(sp.base_name()) {
+        if entry.nar_hash() != *hash || entry.nar_size() == 0 {
+            return Err(fail(format!(
+                "input store snapshot '{full}' has inconsistent NAR metadata"
+            )));
+        }
+        check_path_snapshot_kind(&sp, entry.stat(b"", false)).map_err(fail)?;
+        adopt(ev, &sp, &entry);
+        return Ok(true);
+    }
+    let kind = match fs::symlink_metadata(&full) {
+        Ok(m) => trace::Kind::of(&Ok(m)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => trace::Kind::Missing,
+        Err(e) => return Err(fail(format!("getting status of '{full}': {e}"))),
+    };
+    ev.trace().stat(full.as_bytes(), false, kind);
+    if kind != trace::Kind::Missing {
+        if !crate::store::locate::local_metadata_available()
+            .map_err(|e| fail(format!("opening local snapshot registration metadata: {e}")))?
+        {
+            return provider_path_snapshot(ev, &sp, hash, pos);
+        }
+        // Only the pinned actual-local database can authenticate this filesystem
+        // origin. A Unix worker may own another physical store; when direct
+        // metadata access is unavailable its bytes must be verified and cached.
+        let found = crate::store::locate::local_path_info(std::slice::from_ref(&sp), ev.session())
+            .map_err(|e| fail(e.to_string()))?;
+        let info = found.into_iter().next().flatten();
+        if let Some(info) = info {
+            check_path_snapshot(&sp, hash, &info).map_err(fail)?;
+            check_path_snapshot_kind(
+                &sp,
+                match kind {
+                    trace::Kind::Directory => Some(nar::FileType::Directory),
+                    trace::Kind::Regular => Some(nar::FileType::Regular),
+                    _ => None,
+                },
+            )
+            .map_err(fail)?;
+            ev.known.add(
+                sp,
+                SourceOrigin::tree(SrcPath::fs(&full, None), *hash, info.nar_size),
+            );
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// A worker's metadata can name only its own bytes, never an unchecked local
+/// logical path. Populate the private immutable input store once from the same
+/// connection's NAR; subsequent evaluations need neither provider nor rehash.
+fn provider_path_snapshot(
+    ev: &mut Evaluator,
+    sp: &StorePath,
+    hash: &Hash,
+    pos: Pos,
+) -> EvalResult<bool> {
+    let fail = |e: String| Error::boxed(ErrorKind::Io, e, pos);
+    if !matches!(
+        Transport::parse(&nix_conf(ev.session()).store()),
+        Some(Transport::Unix(_))
+    ) {
+        return Ok(false);
+    }
+    let session = ev.session().clone();
+    let Some(conn) = ev.store.get(&session) else {
+        return Ok(false);
+    };
+    let full = sp.to_full_string();
+    let Some(info) = conn
+        .query_path_info(&full, &mut |_| {})
+        .map_err(|e| fail(e.to_string()))?
+    else {
+        return Ok(false);
+    };
+    check_path_snapshot(sp, hash, &info).map_err(fail)?;
+    let cached = crate::store::locate::cache_nar(conn, &info);
+    let (key, entry) = match cached {
+        Ok(cached) => cached,
+        Err(e) => {
+            ev.store.conn = None;
+            return Err(fail(e.to_string()));
+        }
+    };
+    if key != *sp {
+        return Err(fail(format!(
+            "locked path snapshot '{sp}' has inconsistent cache identity"
+        )));
+    }
+    check_path_snapshot_kind(sp, entry.stat(b"", false)).map_err(fail)?;
+    adopt(ev, sp, &entry);
+    Ok(true)
+}
+
+/// Declared snapshots require a raw file or directory root, unlike the general
+/// byte cache, which also retains legitimate stored symlinks.
+fn check_path_snapshot_kind(sp: &StorePath, kind: Option<nar::FileType>) -> Result<(), String> {
+    if matches!(
+        kind,
+        Some(nar::FileType::Directory | nar::FileType::Regular)
+    ) {
+        Ok(())
+    } else {
+        Err(format!(
+            "locked path snapshot '{sp}' is not a file or directory"
+        ))
+    }
+}
+
+/// A path fetch produces a recursive content-addressed source without refs.
+/// Validate all of that metadata before using immutable bytes without rehashing.
+fn check_path_snapshot(sp: &StorePath, hash: &Hash, info: &PathInfo) -> Result<(), String> {
+    let nar = Hash::parse_any(&info.nar_hash, Some(HashAlgo::Sha256));
+    let ca = format!("fixed:r:sha256:{}", hash.to_nix32());
+    if info.path != *sp
+        || !nar.is_ok_and(|h| h == *hash)
+        || info.ca != ca
+        || !info.references.is_empty()
+        || info.nar_size == 0
+    {
+        return Err(format!(
+            "locked path snapshot '{sp}' has inconsistent content-addressed NAR metadata"
+        ));
+    }
+    Ok(())
 }
 
 /// fetchers.cc:getAccessorUnchecked: a locked input carries `__final`, so Nix
