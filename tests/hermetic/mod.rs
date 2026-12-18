@@ -12,12 +12,14 @@ use std::ffi::OsStr;
 use std::process::{Command, Output};
 use tempfile::TempDir;
 
-/// The IETS_ settings every run gets. tests/e2e gives them to Nix too, so a
-/// shell either one starts has the same environment.
+/// The settings every run gets. tests/e2e gives them to Nix too, so a shell
+/// either one starts has the same environment.
 pub const ENV: &[(&str, &str)] = &[
     // a loaded machine must not turn a completion into none
     ("IETS_COMPLETE_MS", "0"),
     ("IETS_PROGRESS", "false"),
+    // Each daemon connection re-execs Nix; don't allocate one GC thread per host CPU.
+    ("GC_MARKERS", "2"),
 ];
 
 /// What a process needs to start, and nothing that changes what iets does.

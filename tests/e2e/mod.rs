@@ -123,7 +123,7 @@ impl Store {
         let mut cmd = Command::new(daemon);
         Store::env(d, &mut cmd);
         let log = fs::File::create(d.join("daemon.log")).unwrap();
-        cmd.args(["--store", "local"])
+        cmd.args(["--option", "store", "local"])
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
             .stderr(log)
@@ -319,10 +319,11 @@ impl Store {
         Store::env(self.dir(), &mut cmd);
         let log = fs::File::create(root.join("daemon.log")).unwrap();
         let store = builder_store(&root, &self.store_dir());
-        // A daemon that execs a worker for each connection inherits NIX_REMOTE.
-        // Without a sandbox a builder would write into the first store's paths.
+        // Nix 2.36 re-execs its workers with settings serialized in NIX_CONFIG.
+        // `--option store` preserves the relocated backing store for each worker.
         cmd.env("NIX_DAEMON_SOCKET_PATH", root.join("socket"))
             .env("NIX_REMOTE", &store)
+            .args(["--option", "store", &store])
             .args(["--option", "sandbox-fallback", "false"])
             .args(["--option", "sandbox-paths", "/nix/store"]);
         for (k, v) in opts {
