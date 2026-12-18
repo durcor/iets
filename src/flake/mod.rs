@@ -446,7 +446,16 @@ fn load_flake_tree(
     let source_info = fetch::emit_tree_attrs(ev, &root, Some("self"), pos)?;
     ev.known.name_flake(&root.path, lock.root.clone());
     if top {
-        ev.known.mark_root(&root.path);
+        let checkout = match &fr.source {
+            SourceRef::Path(root)
+            | SourceRef::Tracked { root, .. }
+            | SourceRef::Commit { root, .. }
+            | SourceRef::Submodules { root, .. } => Some(root),
+            SourceRef::Locked(_) => None,
+        };
+        if let Some(dir) = checkout {
+            ev.known.mark_root(&root.path, dir.clone());
+        }
     }
     check_declared_inputs(ev, attrs, inputs, &lock, pos)?;
     if top && attrs.get(ev.sym(b"nixConfig")).is_some() {

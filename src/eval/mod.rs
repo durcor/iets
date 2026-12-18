@@ -329,8 +329,9 @@ pub struct Evaluator {
     pub files: Files,
     pub globals: Globals,
     pub root_env: &'static EnvObj,
-    /// Resolved path -> lazy import thunk (`parallel::import_thunk`).
-    import_cache: SharedMap<Vec<u8>, Word>,
+    /// Compilation path -> lazy import thunk and, for a virtual import,
+    /// the resolved source accessor that supplies the bytes.
+    import_cache: SharedMap<Vec<u8>, (Word, Option<Arc<SrcPath>>)>,
     /// The same thunks by the path `import` was given, as eval.cc's
     /// `importResolutionCache`: a file imported from many places is
     /// resolved once, not stat'ed again on every call. Only a resolution
@@ -450,10 +451,9 @@ pub struct Known {
     pub flake: Option<String>,
     /// Copied from a local path by this evaluation (`read-through-copy`).
     pub copy: bool,
-    /// The tree of the flake on the command line. A fetch from the local
-    /// file system reads below its directory through this copy
-    /// (`builtins::store_hooks::local_source`).
-    pub root: bool,
+    /// Checkout named by the command-line flake. It can be backed by a
+    /// committed input-store snapshot rather than the working directory.
+    pub root: Option<PathBuf>,
     /// From `builtins.fetchClosure`: a build sends it to a store that lacks it.
     pub fetched: Option<Arc<Fetched>>,
     /// A realised output read from the outputs cache. Not an origin: the
@@ -532,24 +532,24 @@ impl SharedMap<StorePath, Known> {
         }
     }
 
-    pub fn mark_root(&self, p: &StorePath) {
+    pub fn mark_root(&self, p: &StorePath, checkout: PathBuf) {
         if let Some(k) = self.lock().get_mut(p) {
-            k.root = true;
+            k.root = Some(checkout);
         }
     }
 
     /// The root tree and the local directory it stands for.
     pub fn root_tree(&self) -> Option<(StorePath, PathBuf)> {
-        let t = self.lock();
-        let (p, k) = t.iter().find(|(_, k)| k.root)?;
-        let dir = k.origin.as_ref()?.at.local()?;
-        Some((p.clone(), dir))
+        self.lock()
+            .iter()
+            .find_map(|(p, k)| k.root.as_ref().map(|d| (p.clone(), d.clone())))
     }
 
     /// The locked trees no local directory stands for, by lock node name.
     pub fn inputs(&self) -> Vec<(StorePath, String)> {
         self.lock()
             .iter()
+            .filter(|(_, k)| k.root.is_none())
             .filter(|(_, k)| k.origin.as_ref().and_then(|o| o.at.local()).is_none())
             .filter_map(|(p, k)| k.flake.clone().map(|v| (p.clone(), v)))
             .collect()
@@ -1342,13 +1342,14 @@ impl Evaluator {
             read_through_copy(self, path, pos)?;
             return self.force(w);
         }
-        let resolved = self.resolve_import_path(path, pos)?;
+        let (resolved, source) = self.resolve_import_path(path, pos)?;
         // parallel: one lazy thunk per file; forcing it does the work once
-        let w = match self.import_cache.get(&resolved) {
-            Some(w) => w,
+        let (w, _) = match self.import_cache.get(&resolved) {
+            Some(entry) => entry,
             None => {
                 let t = parallel::import_thunk(self, &resolved, pos);
-                self.import_cache.get_or_insert(resolved, t)
+                self.import_cache
+                    .get_or_insert(resolved, (t, source.map(Arc::new)))
             }
         };
         self.import_by_given.insert(path.to_vec(), w);
@@ -1363,8 +1364,11 @@ impl Evaluator {
         path: &[u8],
         pos: Pos,
     ) -> EvalResult<Word> {
-        let resolved = self.resolve_import_path(path, pos)?;
-        let src = self.read_source(&resolved, pos)?;
+        let (resolved, source) = self.resolve_import_path(path, pos)?;
+        let src = match source {
+            Some(at) => self.read_source_at(&resolved, &at, pos)?,
+            None => self.read_source(&resolved, pos)?,
+        };
         let names: Vec<Sym> = scope.iter().map(|a| a.sym).collect();
         let dir = dir_of(&resolved).to_vec();
         let ir = self.compile_path(&resolved, src, &dir, Some(&names))?;
@@ -1375,28 +1379,41 @@ impl Evaluator {
         self.eval(env, ir)
     }
 
-    fn resolve_import_path(&mut self, path: &[u8], pos: Pos) -> EvalResult<Vec<u8>> {
+    fn resolve_import_path(
+        &mut self,
+        path: &[u8],
+        pos: Pos,
+    ) -> EvalResult<(Vec<u8>, Option<SrcPath>)> {
         let mut p = path.to_vec();
         if p.starts_with(CorePkgs::PREFIX) {
-            return Ok(p);
+            return Ok((p, None));
         }
         store_hooks::confine(self, &p, store_hooks::Follow::Full, pos)?;
         // Only a final host link changes the base of relative imports
         // (eval.cc:resolveExprPath). Ancestors keep their lexical spelling.
         let mut hops = 0;
-        let is_dir = loop {
-            let located = store_hooks::locate(self, &p);
-            let virtual_tree = located.is_some();
-            let at = store_hooks::check(self, located, &p, store_hooks::Follow::Full, pos)?;
+        let (is_dir, mut source) = loop {
+            if let Some(at) = store_hooks::locate(self, &p) {
+                if hops == 0 {
+                    read_through_copy(self, &p, pos)?;
+                }
+                let target = store_hooks::resolve_links(self, &p, store_hooks::Follow::Full, pos)?;
+                let at = if target == p {
+                    Some(at)
+                } else {
+                    store_hooks::locate(self, &target)
+                };
+                p = target;
+                let at = store_hooks::check(self, at, &p, store_hooks::Follow::Full, pos)?;
+                break (at.is_dir(self), Some(at));
+            }
+            let at = store_hooks::check(self, None, &p, store_hooks::Follow::Full, pos)?;
             if hops == 0 {
                 read_through_copy(self, &p, pos)?;
             }
-            if virtual_tree {
-                break at.is_dir(self);
-            }
             match at.stat(self, false) {
                 Ok(FileKind::Symlink) => {}
-                kind => break kind.map(|k| k == FileKind::Directory),
+                kind => break (kind.map(|k| k == FileKind::Directory), None),
             }
             let Some(target) = self.trace().read_link(&p).map_err(|e| {
                 Error::boxed(
@@ -1410,7 +1427,7 @@ impl Evaluator {
                 )
             })?
             else {
-                break at.is_dir(self);
+                break (at.is_dir(self), None);
             };
             if hops == 1024 {
                 bail!(
@@ -1432,7 +1449,22 @@ impl Evaluator {
             p = compile::canon_path(&joined);
         };
         match is_dir {
-            Ok(true) => p.extend_from_slice(b"/default.nix"),
+            Ok(true) => {
+                p.extend_from_slice(b"/default.nix");
+                if source.is_some() {
+                    // Keep the directory's default.nix as the compilation
+                    // path, even when its bytes come from a linked file.
+                    let (target, at) =
+                        store_hooks::located(self, p.clone(), store_hooks::Follow::Full, pos)?;
+                    source = Some(store_hooks::check(
+                        self,
+                        at,
+                        &target,
+                        store_hooks::Follow::Full,
+                        pos,
+                    )?);
+                }
+            }
             Ok(false) => {}
             Err(e) => bail!(
                 ErrorKind::Io,
@@ -1442,7 +1474,7 @@ impl Evaluator {
                 crate::error::io_text(&e)
             ),
         }
-        Ok(p)
+        Ok((p, source))
     }
 
     /// `<name>` lookup.
@@ -1516,7 +1548,14 @@ impl Evaluator {
         {
             return Ok(src.to_vec());
         }
-        match store_hooks::resolve(self, resolved).read_import(self) {
+        if let Some((_, Some(at))) = self.import_cache.get(resolved) {
+            return self.read_source_at(resolved, &at, pos);
+        }
+        self.read_source_at(resolved, &store_hooks::resolve(self, resolved), pos)
+    }
+
+    fn read_source_at(&self, resolved: &[u8], at: &SrcPath, pos: Pos) -> EvalResult<Vec<u8>> {
+        match at.read_import(self) {
             Ok(s) => Ok(s),
             Err((_, e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
                 Err(Error::boxed(ErrorKind::Io, e.to_string(), pos))

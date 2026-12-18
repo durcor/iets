@@ -961,7 +961,18 @@ fn local_file(ev: &Evaluator, url: &str, pos: Pos) -> EvalResult<Option<SrcPath>
             store_hooks::mode_name(ev)
         );
     }
-    let (_, at) = store_hooks::local_source(ev, path.as_bytes(), pos)?;
+    let (resolved, at) = store_hooks::local_source(ev, path.as_bytes(), pos)?;
+    // A flat cache entry can share the name and hash of a hidden member.
+    // A virtual tree must actually contain the URL's member before reuse.
+    if ev.known.under(&resolved).is_some() {
+        at.stat(ev, true).map_err(|e| {
+            Error::boxed(
+                ErrorKind::Io,
+                format!("getting status of '{path}': {}", crate::error::io_text(&e)),
+                pos,
+            )
+        })?;
+    }
     Ok(Some(at))
 }
 
