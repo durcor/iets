@@ -699,7 +699,7 @@ lines have no `stats`.
 | `--impure` | identical | Turns off the pure evaluation that `--flake` implies. |
 | `--show-trace` | accepted | The trace is always in the error text. With `--log-format internal-json` it also goes into the error records, as in Nix. |
 | `--option k v` | as for `eval` | `allow-import-from-derivation`, `restrict-eval`, and `allowed-uris` are applied. `eval-cache` holds on its own: iets has no Nix evaluation cache. Unimplemented client settings and every store setting (substituters) give one `ignored-setting` warning. |
-| `--quiet`, `--verbose`, `--debug` | `--quiet` only | `--quiet` drops the stderr summary. `--verbose` and `--debug` give one `ignored-flag` warning: iets has one log level. |
+| `--quiet`, `--verbose`, `--debug` | accepted | `--quiet` drops the summary without suppressing job diagnostics. `--verbose` raises the diagnostic level; `--debug` selects the debug level. JSON job results are unchanged. |
 | `--log-format F` | accepted | `internal-json`: stderr is Nix's `@nix {...}` records, with a `code` and a `hint` on each error. `raw`, `raw-with-logs`, `bar`, `bar-with-logs`: plain lines. |
 | `--max-jobs N` | identical | It limits the builds of an import from derivation. `0` refuses them. |
 | `--provenance` | iets only | Adds a `pos` key to each job: the `file:line:col` of the derivation, mapped back to your local tree (`docs/explanation/provenance.md`). nix-eval-jobs 2.35 has no such key, so the flag is off by default. |

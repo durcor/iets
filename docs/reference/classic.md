@@ -103,9 +103,7 @@ Flags: `[FILE...]` (default `.`), `-E`, `-A`, `--arg`/`--argstr`, `-I`,
 `-o`/`--out-link`, `--no-out-link`/`--no-link`, `-j`/`--max-jobs`,
 `--cores`, `-k`, `-K`, `-Q`/`--no-build-output`, `--quiet`, `-v`,
 `--show-trace`, `--option`, `--store`, and `--add-drv-link` and
-`--indirect` (these two do nothing in Nix either). `-v` has no effect and
-gives one warning (`docs/reference/divergences.md`, **Flags and settings
-with no effect**).
+`--indirect` (these two do nothing in Nix either).
 
 It uploads the closure once and builds every root in one go. Then it makes
 the links, as Nix does:
@@ -633,11 +631,12 @@ these:
 
 - `store = auto` is the daemon socket. The real Nix uses the local store
   directly when it can write to it.
-- `-Q`/`--no-build-output` drops the daemon's log lines. In Nix 2.36 it only
-  switches the log format to `raw`. `--quiet` does the same here. In Nix it
-  lowers the log level by one.
+- `-Q`/`--no-build-output` controls builder log display. Separately, `-v` or
+  `--verbose` raises the message level, `--quiet` lowers it, and `--debug`
+  selects the debug level. These flags are applied in argv order; `-vv`
+  counts twice. Internal-JSON build activities remain available to monitors.
 - A flag or setting that has no effect gives one warning on stderr, where
-  Nix prints nothing: `-v`/`--verbose`, `--eval-store auto` and `log-lines`, and
+  Nix prints nothing: `--eval-store auto` and `log-lines`, and
   `--accept-flake-config` and `accept-flake-config = true` when the flake
   has a `nixConfig`. Any other client setting
   that iets has nothing for (`abort-on-warn`, `eval-system`, …) falls back.

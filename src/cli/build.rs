@@ -16,11 +16,9 @@ use crate::argv;
 use crate::build::fixhash::{self, Answer};
 use crate::build::render::Style;
 use crate::build::{Outcome, Target};
-use crate::cli::help::{arg_error, each_arg};
+use crate::cli::help::arg_error;
 use crate::cli::render::{self, text};
-use crate::cli::{
-    self, EvalArgs, Input, Run, devenv, parse_eval_args_with_overrides, report, run_for,
-};
+use crate::cli::{self, EvalArgs, Input, Run, devenv, parse_eval_args_with, report, run_for};
 use crate::config;
 use crate::error::Error as CrateError;
 use crate::eval::{self, Evaluator};
@@ -118,21 +116,22 @@ pub(super) fn source_override(sources: &mut HashMap<String, PathBuf>, spec: &str
 
 fn parse(argv: &[String]) -> (BuildArgs, EvalArgs) {
     let mut b = BuildArgs::default();
-    let mut rest: Vec<String> = Vec::new();
-    each_arg(argv, |s, next| match s {
-        "--builder" => b.url = Some(next()),
-        "--timings" => b.timings = true,
-        "--no-build" => b.no_build = true,
-        "--dry-run" => b.dry_run = true,
-        "--json" => b.json = true,
-        "-k" | "--keep-going" => b.keep_going = true,
-        "--fetch-to" => b.fetch_to = Some(argv::os(&next()).into()),
-        "-o" | "--out-link" => b.out_link = Some(next()),
-        "--out" => b.outputs.push(next()),
-        "--source" => source_override(&mut b.sources, &next()),
-        s => rest.push(s.to_string()),
+    let (a, overrides) = parse_eval_args_with(argv, |_, s, next, _| {
+        match s {
+            "--builder" => b.url = Some(next()),
+            "--timings" => b.timings = true,
+            "--no-build" => b.no_build = true,
+            "--dry-run" => b.dry_run = true,
+            "--json" => b.json = true,
+            "-k" | "--keep-going" => b.keep_going = true,
+            "--fetch-to" => b.fetch_to = Some(argv::os(&next()).into()),
+            "-o" | "--out-link" => b.out_link = Some(next()),
+            "--out" => b.outputs.push(next()),
+            "--source" => source_override(&mut b.sources, &next()),
+            _ => return false,
+        }
+        true
     });
-    let (a, overrides) = parse_eval_args_with_overrides(&rest);
     b.root_key = root_key(&installables(&a));
     b.config = config::Config::load(&overrides).unwrap_or_else(|e| session::exit(e.report()));
     b.overrides = overrides;

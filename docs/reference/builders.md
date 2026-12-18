@@ -44,13 +44,12 @@ In classic mode, iets falls back to the real nix.
   filter accepted, a fetched input, or a `builtins.toFile` text held in
   memory. After hashing, iets checks that the NAR still gives the planned
   store path. If the tree changed since evaluation, the build fails.
-- **Sources the evaluation did not add** (under a derivation read from the
-  store, or a path pinned with `builtins.storePath`) go to one
-  `nix path-info --json` call. A path the local store has as a recursive
-  sha256 source or a text file is read from `/nix/store`. Anything else,
-  such as an input-addressed build output or a path that is not valid
-  locally, is left to the daemon. Nix treats such an `inputSrcs` entry the
-  same way: it must be valid or substitutable on the builder.
+- **Sources the evaluation did not add** may already be registered in its
+  store, including input-addressed build outputs. iets copies their NARs
+  and full registration metadata, following references before referrers.
+  A worker's metadata is paired with bytes from that same worker, not a
+  same-named path in a different filesystem namespace. Unavailable paths
+  are left to the destination's substituters.
 
 iets walks the closure once and reads nothing during the walk. It asks the
 daemon which paths it has, then finds and hashes only the sources the daemon
@@ -262,12 +261,10 @@ endpoint refuses with `UNIMPLEMENTED`. That is why `nix` needs
 
 ### `write` tokens
 
-`write`, the role an OIDC token usually gets, may request builds and
-import **signed** paths. Everything iets uploads is content-addressed, so
-the daemon computes the address again and accepts it without a signature.
-Only an unsigned, input-addressed path (an output built locally) needs the
-`trusted` role, which iets never needs, because it uploads only sources and
-derivations.
+`write`, the role an OIDC token usually gets, may request builds and import
+**signed** paths. The destination can verify content-addressed sources and
+derivations without signatures. Local input-addressed outputs retain their
+original signatures; unsigned ones still need a trusted destination client.
 
 Outputs land in the farm's binary cache. `--fetch-to` restores them into a
 directory. Without an out-link (`iets build -o`, or `result` under the

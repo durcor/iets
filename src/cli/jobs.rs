@@ -721,7 +721,7 @@ mod tests {
             assert_eq!(log::verbosity(), 3);
             assert!(matches!(&a.input, Some(Input::Expr(e)) if e == "--verbose"));
             assert!(matches!(&a.args[0], (name, crate::api::ArgKind::Str(v))
-                if name == "value" && v == value));
+                if name.as_slice() == b"value" && v == value));
             assert_eq!(
                 worker_argv(&argv, &mut j),
                 [vec!["--".to_string()], argv].concat()

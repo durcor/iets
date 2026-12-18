@@ -21,6 +21,50 @@ fn run(bin: &Iets, args: &[&str]) -> Output {
     bin.cmd().args(args).output().expect("run iets")
 }
 
+#[rstest]
+fn native_build_keeps_flag_shaped_operands(bin: Iets) {
+    for flag in ["-j", "--max-jobs", "--cores"] {
+        let output = run(
+            &bin,
+            &[
+                "build",
+                "--builder",
+                "unix:///nonexistent/adjacency.socket",
+                flag,
+                "--dry-run",
+                "1",
+                "-E",
+                "throw \"evaluated-before-validation\"",
+            ],
+        );
+        let error = stderr(&output);
+        assert!(
+            !output.status.success() && !error.contains("evaluated-before-validation"),
+            "{flag}: {error}"
+        );
+    }
+    for operand in ["--dry-run", "--no-build", "--json", "--timings", "-k"] {
+        let output = run(
+            &bin,
+            &[
+                "build",
+                "--builder",
+                "unix:///nonexistent/adjacency.socket",
+                "--argstr",
+                "value",
+                operand,
+                "-E",
+                "{ value }: throw (\"literal-operand:\" + value)",
+            ],
+        );
+        let error = stderr(&output);
+        assert!(
+            error.contains(&format!("literal-operand:{operand}")),
+            "{operand}: {error}"
+        );
+    }
+}
+
 fn run_complete(mut c: Command, words: &[&str]) -> String {
     let o = c.arg("__complete").args(words).output().expect("run iets");
     assert_eq!(o.status.code(), Some(0), "{words:?}: {}", stderr(&o));

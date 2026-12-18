@@ -27,6 +27,13 @@ purely by default, so it has no `<nixpkgs>` search path and no
 `builtins.currentSystem`. An expression that reads either needs
 `--impure`.
 
+## Use iets from NH
+
+In a flake, `inputs.iets.lib.mkNh pkgs inputs.iets.packages.${system}.default
+pkgs.nixVersions.latest nh` wraps an existing NH package. Its `nix` subprocesses
+use iets without replacing the `nix` on your shell's `PATH`. NH still receives
+internal-JSON build events for monitoring.
+
 ## Replace `nix search`
 
 ```sh

@@ -833,7 +833,7 @@ mod tests {
             let n = parse_eval(&argv).unwrap();
             assert!(
                 matches!(&n.c.flags.args[0], (name, crate::api::ArgKind::Str(value))
-                if name == "value" && value == "--debug")
+                if name.as_slice() == b"value" && value == "--debug")
             );
             for level in 0..=7 {
                 crate::log::msg(level, &format!("message{level}"));
