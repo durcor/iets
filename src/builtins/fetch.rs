@@ -344,6 +344,9 @@ fn fetch_tree_inner(
             }
         }
         "git" if !attrs.contains_key("narHash") => fetch_git::unhashed(ev, attrs, !from_url, pos)?,
+        "git" if matches!(scope, FetchScope::DeclaredInput) => {
+            source::locked_declared_git(ev, &attrs, pos)?
+        }
         "github" | "gitlab" | "sourcehut" | "git" | "tarball" | "file" => {
             source::tree(ev, &SourceRef::Locked(attrs), pos)?
         }
@@ -407,7 +410,7 @@ pub fn fetch_tarball_builtin(ev: &mut Evaluator, args: &[Word], pos: Pos) -> Eva
         ("url".into(), AttrVal::Str(url)),
         ("narHash".into(), AttrVal::Str(hash.to_sri())),
     ]);
-    source::ensure_readable(ev, &sp, &hash, &attrs, pos)?;
+    source::ensure_readable(ev, &sp, &hash, &attrs, None, pos)?;
     Ok(paths::store_path_string(ev, &sp))
 }
 

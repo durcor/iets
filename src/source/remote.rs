@@ -106,8 +106,23 @@ pub fn locked(ev: &mut Evaluator, attrs: &Attrs, pos: Pos) -> EvalResult<Tree> {
     locked_unchecked(ev, attrs, pos)
 }
 
+/// Only call-flake may give a revision-locked Git input its own checkout.
+pub(crate) fn locked_declared_git(ev: &mut Evaluator, attrs: &Attrs, pos: Pos) -> EvalResult<Tree> {
+    check_input_uri(ev, attrs, pos)?;
+    locked_inner(ev, attrs, true, pos)
+}
+
 /// [`locked`] for an input whose URI was checked already.
 pub(crate) fn locked_unchecked(ev: &mut Evaluator, attrs: &Attrs, pos: Pos) -> EvalResult<Tree> {
+    locked_inner(ev, attrs, false, pos)
+}
+
+fn locked_inner(
+    ev: &mut Evaluator,
+    attrs: &Attrs,
+    declared_git: bool,
+    pos: Pos,
+) -> EvalResult<Tree> {
     let Some(nar_hash) = str_attr(attrs, "narHash") else {
         if is_forge_type(attrs) && str_attr(attrs, "rev").is_some_and(flakeref::is_rev) {
             return by_rev(ev, attrs, pos);
@@ -133,7 +148,14 @@ pub(crate) fn locked_unchecked(ev: &mut Evaluator, attrs: &Attrs, pos: Pos) -> E
     attrs.insert("narHash".into(), AttrVal::Str(hash.to_sri()));
     let path = treestore::store_path("source", &hash)
         .map_err(|e| Error::boxed(ErrorKind::Eval, e.to_string(), pos))?;
-    ensure_readable(ev, &path, &hash, &attrs, pos)?;
+    let repo = if declared_git && str_attr(&attrs, "rev").is_some_and(flakeref::is_rev) {
+        str_attr(&attrs, "url")
+            .and_then(fetch_git::local_git_path)
+            .and_then(|dir| store_hooks::declared_git_dir(ev, dir.as_bytes()))
+    } else {
+        None
+    };
+    ensure_readable(ev, &path, &hash, &attrs, repo.as_deref(), pos)?;
     Ok(Tree {
         path,
         attrs,
@@ -692,9 +714,12 @@ pub fn ensure_readable(
     sp: &StorePath,
     nar_hash: &Hash,
     attrs: &Attrs,
+    repo: Option<&Path>,
     pos: Pos,
 ) -> EvalResult<()> {
-    check_local(ev, attrs, pos)?;
+    if repo.is_none() {
+        check_local(ev, attrs, pos)?;
+    }
     ev.known.lock().entry(sp.clone()).or_default();
     let full = sp.to_full_string();
     if valid_in_store(ev, sp, IngestionMethod::Recursive, nar_hash) {
@@ -724,7 +749,7 @@ pub fn ensure_readable(
         return Ok(());
     }
     if str_attr(attrs, "type") == Some("git") {
-        return fetch_git_input(ev, sp, nar_hash, &name, attrs, pos);
+        return fetch_git_input(ev, sp, nar_hash, &name, attrs, repo, pos);
     }
     bail!(
         ErrorKind::Unsupported,
@@ -1330,6 +1355,7 @@ fn fetch_git_input(
     nar_hash: &Hash,
     name: &str,
     attrs: &Attrs,
+    repo: Option<&Path>,
     pos: Pos,
 ) -> EvalResult<()> {
     let url = str_attr(attrs, "url").unwrap_or("");
@@ -1344,7 +1370,10 @@ fn fetch_git_input(
         }
         None => url.to_string(),
     };
-    let tree = fetch_git::tree(ev, attrs, &url, name, pos)?;
+    let tree = match repo {
+        Some(repo) => fetch_git::tree_at(ev, attrs, &url, name, Some(repo), pos),
+        None => fetch_git::tree(ev, attrs, &url, name, pos),
+    }?;
     if tree.path != *sp {
         let got = str_attr(&tree.attrs, "narHash").unwrap_or("");
         let mut e = Error::new(

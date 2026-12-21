@@ -426,6 +426,35 @@ pub fn local_dir(ev: &Evaluator, path: &[u8], pos: Pos) -> EvalResult<PathBuf> {
     }
 }
 
+/// The private locked-input hook can read an independent checkout inside the
+/// project without consulting the outer Git index. Check both the named and
+/// resolved locations before a store hit or Git can answer for the input.
+pub(crate) fn declared_git_dir(ev: &Evaluator, path: &[u8]) -> Option<PathBuf> {
+    if !ev.pure() || ev.restrict_eval() {
+        return None;
+    }
+    let (_, root) = ev.known.root_tree()?;
+    let checkout = os(path);
+    if checkout == root || !checkout.starts_with(&root) {
+        return None;
+    }
+    let repo = sys::fs::canonicalize(&checkout).ok()?;
+    let real_root = sys::fs::canonicalize(&root).ok()?;
+    if repo == real_root || !repo.starts_with(&real_root) {
+        return None;
+    }
+    // The exception is for a checkout with its own in-place Git directory,
+    // not for a bare repo or a .git redirect to a different checkout.
+    let marker = sys::path_to_internal(&repo.join(".git"));
+    if ev.trace().stat_now(&marker, false) != Kind::Directory {
+        return None;
+    }
+    ev.trace()
+        .canon(&sys::path_to_internal(&root), Some(&real_root));
+    ev.trace().canon(path, Some(&repo));
+    Some(repo)
+}
+
 /// Whether `path` is the root tree's store path or lies below it.
 fn in_root_copy(ev: &Evaluator, path: &[u8]) -> bool {
     let Some((sp, _)) = ev.known.root_tree() else {

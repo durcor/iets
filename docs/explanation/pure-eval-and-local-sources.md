@@ -103,6 +103,12 @@ in place. It must be a directory on disk that the root holds: under a flake
 the flake's own repository or a directory it tracks, else a directory of the
 project.
 
+An explicitly declared `git+file` input with a locked revision and `narHash`
+can also name a separate checkout with its own `.git` directory beneath the
+local flake root, even if the outer Git index ignores it. The resolved checkout
+must still be inside the project, and the input exposes only the locked tree.
+This does not extend public `fetchGit` or `fetchTree`, or restricted evaluation.
+
 The rule is about what an expression may ask for. `iets prefetch URL` reads
 the URL its user typed, and `nix flake prefetch-inputs` takes `--impure` for
 a lock whose inputs lie elsewhere on the machine.

@@ -1841,6 +1841,112 @@ fn online_inputs() {
     });
 }
 
+/// A declared Git input is a revision, not a path in the enclosing index.
+#[rstest::rstest]
+#[case::default_branch("")]
+#[case::named_branch("?ref=main")]
+fn nested_locked_git_input_uses_its_own_revision(#[case] query: &str) {
+    let Some(f) = F::new() else {
+        return;
+    };
+    let outer = f.work().join("outer");
+    let sub = outer.join("sub");
+    let dir = outer.to_str().unwrap();
+    write(&sub.join("p.nix"), &format!("1 # {}\n", f.w("unique")));
+    git(&sub, &["init", "-q"]);
+    git(&sub, &["add", "p.nix"]);
+    git(&sub, &["commit", "-qm", "locked revision"]);
+
+    write(&outer.join(".gitignore"), "/sub/\n");
+    write(
+        &outer.join("flake.nix"),
+        &format!(
+            r#"{{
+  inputs.sub = {{ url = "git+file://{dir}/sub{query}"; flake = false; }};
+  outputs = {{ sub, ... }}: {{
+    v = if builtins.pathExists "${{sub}}/p.nix" && !builtins.pathExists "${{sub}}/untracked"
+        then toString (import "${{sub}}/p.nix") else "not the locked tree";
+    o = sub.outPath;
+    public = (builtins.fetchTree ((builtins.fromJSON (builtins.readFile ./flake.lock)).nodes.sub.locked)).outPath;
+  }};
+}}"#,
+        ),
+    );
+    git(&outer, &["init", "-q"]);
+    git(&outer, &["add", ".gitignore", "flake.nix"]);
+    let (expected, out_path) = f.lock_apart(dir, "sub", "nested-reference-store");
+    assert_eq!(expected, "1");
+    git(&outer, &["add", "flake.lock"]);
+    git(&outer, &["commit", "-qm", "outer flake"]);
+
+    write(&sub.join("p.nix"), "2\n");
+    git(&sub, &["commit", "-qam", "move the branch"]);
+    write(&sub.join("untracked"), "not in the locked revision\n");
+
+    let strict = [("IETS_NIX_FALLBACK", "never")];
+    let value_ref = format!("{dir}#v");
+    for (output, reference) in [("v", expected), ("o", out_path)] {
+        let r = format!("{dir}#{output}");
+        let result = f.iets_eval(&strict, &["--raw", "--no-tracing-cache", "--pure-eval", &r]);
+        assert!(result.status.success(), "{}", stderr(&result));
+        assert_eq!(stdout(&result), reference);
+    }
+    let classic = f
+        .iets()
+        .envs(strict)
+        .args([
+            "nix",
+            "eval",
+            "--raw",
+            "--option",
+            "pure-eval",
+            "true",
+            &value_ref,
+        ])
+        .output()
+        .unwrap();
+    assert!(classic.status.success(), "{}", stderr(&classic));
+    assert_eq!(stdout(&classic), "1");
+
+    // The explicit lock grants no access to a public fetchTree call, even
+    // after the contents have made it into the input store.
+    let public = f.iets_eval(&strict, &["--raw", "--pure-eval", &format!("{dir}#public")]);
+    assert!(
+        !public.status.success(),
+        "public fetchTree read the nested repo"
+    );
+    let restricted = f.iets_eval(
+        &strict,
+        &[
+            "--raw",
+            "--pure-eval",
+            "--option",
+            "restrict-eval",
+            "true",
+            &value_ref,
+        ],
+    );
+    assert!(
+        !restricted.status.success(),
+        "restricted eval read the nested repo"
+    );
+
+    let cached = f.iets_eval(&strict, &["--raw", "--pure-eval", &value_ref]);
+    assert!(cached.status.success(), "{}", stderr(&cached));
+    assert_eq!(stdout(&cached), "1");
+
+    // Retargeting the ignored checkout outside the outer repo must not be
+    // accepted even with its exact locked tree already available.
+    let outside = f.work().join("outside");
+    fs::rename(&sub, &outside).unwrap();
+    symlink(&outside, &sub).unwrap();
+    let escaped = f.iets_eval(&strict, &["--raw", "--pure-eval", &value_ref]);
+    assert!(
+        !escaped.status.success(),
+        "Git input escaped the flake root"
+    );
+}
+
 /// Nix locks the Git input in a separate store, so iets must fetch it itself.
 #[test]
 fn a_git_input_needs_no_nix() {

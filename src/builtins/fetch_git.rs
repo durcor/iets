@@ -125,6 +125,20 @@ pub(crate) fn tree(
             false => store_hooks::local_dir(ev, p.as_bytes(), pos),
         })
         .transpose()?;
+    let workdir = root.as_deref().filter(|r| r.join(".git").exists());
+    tree_at(ev, args, url, shown, workdir, pos)
+}
+
+/// Use an already authorized checkout, if there is one, rather than trying
+/// to resolve its URL through another source's filter again.
+pub(crate) fn tree_at(
+    ev: &mut Evaluator,
+    args: &Attrs,
+    url: &str,
+    shown: &str,
+    workdir: Option<&Path>,
+    pos: Pos,
+) -> EvalResult<Tree> {
     if bool_attr(args, "submodules") == Some(true) && bool_attr(args, "exportIgnore") == Some(true)
     {
         bail!(
@@ -134,7 +148,6 @@ pub(crate) fn tree(
         );
     }
     let unpinned = !args.contains_key("rev") && !args.contains_key("ref");
-    let workdir = root.as_deref().filter(|r| r.join(".git").exists());
     match workdir {
         Some(root) if unpinned => {
             let tree = from_workdir(ev, args, root, pos)?;
